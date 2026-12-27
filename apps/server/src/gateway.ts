@@ -52,7 +52,8 @@ export interface GatewayOptions extends GatewayTimingOptions {
 type ConnectionState = 'awaiting_hello' | 'authenticated' | 'closing' | 'closed'
 
 type Peer = { ws: WebSocket; id: string; role: 'host' | 'client'; capabilities: string[]; version: string; modern: boolean; lastPong: number; pendingNonces: string[]; evictedTombstoneUntil?: number }
-type Link = { fastLan: boolean; id: string; host: string; client: string; hostPeer: Peer; clientPeer: Peer; stage: 'pending' | 'accepted' | 'handshake' | 'ready'; created: number; counters: Map<string, number>; preferredTransports: TransportName[]; iceCandidates: number }
+type RelayRate = { windowStart: number; frames: number; bytes: number }
+type Link = { fastLan: boolean; id: string; host: string; client: string; hostPeer: Peer; clientPeer: Peer; stage: 'pending' | 'accepted' | 'handshake' | 'ready'; created: number; counters: Map<string, number>; relayRates: Map<string, RelayRate>; preferredTransports: TransportName[]; iceCandidates: number }
 type DroppedLink = { host: string; client: string; expiresAt: number; droppedFrames: number }
 type HostAttentionState = { digest?: AttentionDigest; lastRevision: number; tokens: number; lastRefillAt: number }
 
@@ -69,6 +70,13 @@ const MAX_DROPPED_LINKS = 16_384
 /** Per-host silent token-bucket throttle for `host.attention.signal` (never disconnects Host). */
 const ATTENTION_SIGNAL_BURST = 5
 const ATTENTION_SIGNAL_REFILL_PER_SEC = 1
+
+/**
+ * Stop forwarding one Relay direction before it can fill the shared Control
+ * socket's slow-consumer budget. The remaining headroom absorbs control and
+ * heartbeat frames, so Relay backpressure closes only its logical connection.
+ */
+const RELAY_FORWARD_HIGH_WATER_BYTES = 2 * MAX_RELAY_FRAME_BYTES
 
 /** Protocol v1 default: at most 256 ICE candidates per logical connection. */
 export const MAX_ICE_CANDIDATES_PER_CONNECTION = 256
@@ -351,17 +359,46 @@ export class Gateway {
   private send(peer: Peer, frame: ControlFrame): void {
     if (peer.ws.readyState !== WebSocket.OPEN) return
     if (peer.ws.bufferedAmount > 4 * MAX_RELAY_FRAME_BYTES) { this.disconnectPeer(peer, 'SLOW_CONSUMER'); return }
-    peer.ws.send(JSON.stringify(frame))
+    try {
+      peer.ws.send(JSON.stringify(frame))
+    } catch (error) {
+      this.logger.warn('ws_send_failed', {
+        peerId: peer.id,
+        role: peer.role,
+        errorName: errorName(error),
+      })
+      this.disconnectPeer(peer, 'CONNECTION_FAILED')
+    }
+  }
+  /**
+   * Best-effort send for connection-scoped notifications and Relay frames.
+   * A backed-up peer must not turn one logical connection failure into a
+   * Control socket teardown for every other connection on that peer.
+   */
+  private trySend(peer: Peer, frame: ControlFrame): boolean {
+    if (peer.ws.readyState !== WebSocket.OPEN) return false
+    if (peer.ws.bufferedAmount > 4 * MAX_RELAY_FRAME_BYTES) return false
+    try {
+      peer.ws.send(JSON.stringify(frame))
+      return true
+    } catch (error) {
+      this.logger.warn('ws_send_failed', {
+        peerId: peer.id,
+        role: peer.role,
+        errorName: errorName(error),
+      })
+      return false
+    }
   }
   private drop(link: Link, code: string): void {
     this.links.delete(link.id)
     this.recordDroppedLink(link)
     const retryable = code !== 'MEMBERSHIP_REQUIRED'
     if (this.isPeerActive(link.hostPeer) && link.hostPeer.modern) {
-      this.send(link.hostPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable }))
+      this.trySend(link.hostPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable }))
     }
     if (this.isPeerActive(link.clientPeer)) {
-      this.send(link.clientPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable }))
+      this.trySend(link.clientPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable }))
     }
   }
   private closePeerSocket(peer: Peer, code: string): void {
@@ -515,7 +552,7 @@ export class Gateway {
     }, this.helloTimeoutMs)
     deadline.unref()
 
-    let windowStart = Date.now(), frames = 0, bytes = 0, droppedFrames = 0, droppedBytes = 0
+    let windowStart = Date.now(), frames = 0, bytes = 0, droppedFrames = 0, droppedBytes = 0, rawFrames = 0, rawBytes = 0
     ws.on('error', (error) => {
       // Error messages can embed payload fragments: log the class and errno only.
       this.logger.warn('ws_socket_error', {
@@ -552,20 +589,26 @@ export class Gateway {
           bytes = 0
           droppedFrames = 0
           droppedBytes = 0
+          rawFrames = 0
+          rawBytes = 0
         }
         const maxDroppedFrames = Math.max(this.maxFramesPerSec * 2, 1024)
         const maxDroppedBytes = 8 * MAX_RELAY_FRAME_BYTES
-        if (frames + droppedFrames + 1 > this.maxFramesPerSec + maxDroppedFrames
-          || bytes + droppedBytes + frameBytes > 16 * MAX_RELAY_FRAME_BYTES + maxDroppedBytes) {
-          throw new ApiError('RATE_LIMITED')
-        }
-        if (state === 'awaiting_hello' && (++frames > this.maxFramesPerSec || (bytes += frameBytes) > 16 * MAX_RELAY_FRAME_BYTES)) {
+        // Relay traffic is bounded per logical connection and sender direction
+        // below. Keep only a coarse aggregate ceiling here so many healthy
+        // Relay connections sharing one Host socket cannot be mistaken for a
+        // control-plane flood, while a hostile peer still has a hard bound.
+        if (++rawFrames > Math.max(this.maxFramesPerSec * 32, 2048)
+          || (rawBytes += frameBytes) > 64 * MAX_RELAY_FRAME_BYTES) {
           throw new ApiError('RATE_LIMITED')
         }
         const envelope = JSON.parse(text) as { v?: unknown }
         if (envelope && envelope.v !== 1) throw new ApiError('UNSUPPORTED_VERSION')
         frame = decodeControlFrame(text)
         if (state === 'awaiting_hello') {
+          if (++frames > this.maxFramesPerSec || (bytes += frameBytes) > 16 * MAX_RELAY_FRAME_BYTES) {
+            throw new ApiError('RATE_LIMITED')
+          }
           if (frame.type !== 'hello') throw new ApiError('AUTH_REQUIRED')
           const p = frame.payload as HelloPayload
           const device = this.store.authenticate(p.accessToken).descriptor
@@ -643,15 +686,29 @@ export class Gateway {
         if (!peer || !this.isPeerActive(peer)) throw new ApiError('AUTH_INVALID')
         this.store.get(peer.id)
         if (this.isDroppedLinkFrame(peer, frame)) {
-          if (++droppedFrames > maxDroppedFrames || (droppedBytes += frameBytes) > maxDroppedBytes) {
+          if (++droppedFrames > maxDroppedFrames
+            || (droppedBytes += frameBytes) > maxDroppedBytes
+            || frames + droppedFrames > this.maxFramesPerSec + maxDroppedFrames
+            || bytes + droppedBytes > 16 * MAX_RELAY_FRAME_BYTES + maxDroppedBytes) {
             throw new ApiError('RATE_LIMITED')
           }
           return
         }
-        if (++frames > this.maxFramesPerSec || (bytes += frameBytes) > 16 * MAX_RELAY_FRAME_BYTES) {
-          throw new ApiError('RATE_LIMITED')
+        const connectionId = (frame.payload as { connectionId?: unknown }).connectionId
+        const relayLink = frame.type === 'relay' && typeof connectionId === 'string'
+          ? this.links.get(connectionId)
+          : undefined
+        const scopedRelay = relayLink !== undefined && (relayLink.hostPeer === peer || relayLink.clientPeer === peer)
+        if (!scopedRelay) {
+          if (++frames > this.maxFramesPerSec || (bytes += frameBytes) > 16 * MAX_RELAY_FRAME_BYTES) {
+            throw new ApiError('RATE_LIMITED')
+          }
+          if (frames + droppedFrames > this.maxFramesPerSec + maxDroppedFrames
+            || bytes + droppedBytes > 16 * MAX_RELAY_FRAME_BYTES + maxDroppedBytes) {
+            throw new ApiError('RATE_LIMITED')
+          }
         }
-        this.handle(peer, frame)
+        this.handle(peer, frame, frameBytes)
       } catch (error) {
         const code = error instanceof ApiError ? error.code : 'INVALID_MESSAGE'
         this.logger.warn('ws_message_error', {
@@ -681,7 +738,7 @@ export class Gateway {
       }
     })
   }
-  private handle(peer: Peer, frame: ControlFrame): void {
+  private handle(peer: Peer, frame: ControlFrame, frameBytes: number): void {
     const p = frame.payload as Record<string, unknown>
     if (frame.type === 'ping') { this.send(peer, createControlFrame('pong', { nonce: p.nonce })); return }
     if (frame.type === 'pong') {
@@ -760,6 +817,7 @@ export class Gateway {
         stage: 'pending',
         created: Date.now(),
         counters: new Map(),
+        relayRates: new Map(),
         preferredTransports,
         iceCandidates: 0,
       }
@@ -827,9 +885,53 @@ export class Gateway {
     } else if (frame.type === 'relay') {
       const counter = (frame.payload as RelayPayload).counter
       if (link.stage !== 'ready' || counter <= (link.counters.get(peer.id) ?? -1)) throw new ApiError('INVALID_MESSAGE')
+      if (!this.consumeRelayRate(link, peer, frameBytes)) {
+        this.drop(link, 'RATE_LIMITED')
+        return
+      }
       link.counters.set(peer.id, counter)
+      this.forwardRelay(link, other, frame, frameBytes)
+      return
     } else throw new ApiError('INVALID_MESSAGE')
     this.send(other, frame)
+  }
+  /**
+   * Bound Relay frames per logical connection and sending device. The Host
+   * socket fans in every Client, so a shared per-socket bucket lets one busy
+   * connection exhaust the quota of unrelated connections and drops the whole
+   * Host Control WebSocket. Each sender direction has its own fixed window.
+   */
+  private consumeRelayRate(link: Link, peer: Peer, frameBytes: number): boolean {
+    const now = Date.now()
+    let rate = link.relayRates.get(peer.id)
+    if (rate === undefined || now - rate.windowStart >= 1000) {
+      rate = { windowStart: now, frames: 0, bytes: 0 }
+      link.relayRates.set(peer.id, rate)
+    }
+    if (rate.frames + 1 > this.maxFramesPerSec
+      || rate.bytes + frameBytes > 16 * MAX_RELAY_FRAME_BYTES) {
+      return false
+    }
+    rate.frames += 1
+    rate.bytes += frameBytes
+    return true
+  }
+  /**
+   * Forward opaque Relay ciphertext with bounded per-direction backpressure.
+   * Once the destination socket cannot accept the next frame, the sender's
+   * logical connection is closed instead of waiting on the Host's shared
+   * socket or disconnecting the Host and every other Client with it.
+   */
+  private forwardRelay(link: Link, other: Peer, frame: ControlFrame, frameBytes: number): void {
+    if (!this.isPeerActive(other) || other.ws.readyState !== WebSocket.OPEN) {
+      this.drop(link, 'CONNECTION_FAILED')
+      return
+    }
+    if (other.ws.bufferedAmount + frameBytes > RELAY_FORWARD_HIGH_WATER_BYTES) {
+      this.drop(link, 'SLOW_CONSUMER')
+      return
+    }
+    if (!this.trySend(other, frame)) this.drop(link, 'SLOW_CONSUMER')
   }
   /**
    * Handle zero-plaintext `host.attention.signal` from an authenticated Host

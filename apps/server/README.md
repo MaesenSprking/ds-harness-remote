@@ -139,6 +139,8 @@ Open <http://localhost:8080>. Set the same Server URL on your Host and Client, t
 
 For public access, use an HTTPS reverse proxy and set `DSH_SERVER_PUBLIC_URL` to your domain. The proxy must support WebSocket Upgrade at `/ws/v1/connect` with an idle timeout above 75 seconds.
 
+Relay ciphertext still shares that Control WebSocket. The Server applies Relay frame and byte budgets separately per logical connection and sending direction, and closes only the affected logical connection when its destination backs up. A busy or stuck Relay connection therefore does not tear down the Host Control socket or unrelated Clients. The Host replies to heartbeats outside its serialized business queue. Host and Client rebuild the connection through the existing policy after three negotiated heartbeat intervals without any inbound control frame; local outbound traffic alone does not renew liveness.
+
 ## Optional standalone P2P signaling
 
 This endpoint is off by default. To offer rendezvous to two external clients, set `DSH_SERVER_P2P_ENABLED=1` in `.env` and forward WebSocket upgrades for `/ws/v1/p2p`. The switch leaves `/ws/v1/connect` and DSH WebRTC, TURN and Relay unchanged. The standalone endpoint shares only `DSH_SERVER_STUN_URLS`. An empty list allows host candidates only. Browser origins must match `DSH_SERVER_PUBLIC_URL`.

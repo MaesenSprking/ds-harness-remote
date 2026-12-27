@@ -172,6 +172,7 @@ export class AdaptiveTransport extends BaseTransport {
   private lease?: ControlLease
   private recoveryTimer?: ReturnType<typeof setTimeout>
   private recoveryOpeningTimer?: ReturnType<typeof setTimeout>
+  private controlLivenessTimer?: ReturnType<typeof setTimeout>
   private recoveryAttempt = 0
   private controlReady = false
   private offered: readonly string[] = []
@@ -387,11 +388,13 @@ export class AdaptiveTransport extends BaseTransport {
       if (typeof raw !== 'string') throw new Error('Adaptive control frames must be text JSON')
       const frame = decodeControlFrame(raw, this.controlFrameLimits)
       this.lastControlReceivedAt = Date.now()
+      if (this.controlReady) this.armControlLiveness()
       if (frame.type === 'hello.ack') {
         this.controlReady = true
         const payload = frame.payload as Partial<HelloAckPayload>
         if (payload.protocol !== PROTOCOL_VERSION) throw new Error('Server selected an unsupported protocol version')
         this.heartbeatIntervalMs = payload.heartbeatIntervalMs
+        this.armControlLiveness()
         this.negotiatedCapabilities = acceptNegotiatedCapabilities(this.offered, payload.capabilities)
         this.controlFrameLimits = {
           maxControlFrameBytes: payload.maxControlFrameBytes,
@@ -761,6 +764,7 @@ export class AdaptiveTransport extends BaseTransport {
   }
 
   private controlLost(error: Error, diagnostic: AdaptiveDisconnectDiagnostic): void {
+    this.clearControlLiveness()
     if (diagnostic.closeCode === 1013 && diagnostic.closeReason === 'rediscover gateway') {
       // A lease can recover on the same gateway only. Let the App resolve the next endpoint.
       // Before establishment connect() rejects without an onDisconnect callback.
@@ -1040,6 +1044,7 @@ export class AdaptiveTransport extends BaseTransport {
     }
     const established = this.connectedAt !== undefined
     this.controlReady = false
+    this.clearControlLiveness()
     // Start every new connection lifetime from a fresh backoff sequence; the
     // counter is reset on a successful recovery hello too, but a terminal
     // failure here must not inherit (or leak) a previous lifetime's attempt
@@ -1099,6 +1104,37 @@ export class AdaptiveTransport extends BaseTransport {
   private clearHandshake(): void {
     if (this.handshakeTimer !== undefined) clearTimeout(this.handshakeTimer)
     this.handshakeTimer = undefined
+  }
+  /**
+   * Detect a control socket that receives nothing for three advertised
+   * heartbeat intervals. Self-hosted Servers do not advertise ControlLease,
+   * so without this timer a half-open Relay control socket can stay "open"
+   * indefinitely. On resume-capable deployments the existing lease decides
+   * whether a healthy data plane may be retained while control reconnects.
+   */
+  private armControlLiveness(): void {
+    this.clearControlLiveness()
+    if (!this.controlReady) return
+    const intervalMs = typeof this.heartbeatIntervalMs === 'number'
+      && Number.isFinite(this.heartbeatIntervalMs)
+      && this.heartbeatIntervalMs > 0
+      ? this.heartbeatIntervalMs
+      : DEFAULT_HEARTBEAT_INTERVAL_MS
+    this.controlLivenessTimer = setTimeout(() => {
+      this.controlLivenessTimer = undefined
+      if (!this.controlReady) return
+      const failure = Object.assign(new Error('Control heartbeat timed out'), {
+        code: 'CONNECTION_FAILED',
+        retryable: true,
+      })
+      if (this.lease) this.controlLost(failure, { reason: 'control-error' })
+      else this.endConnection(failure, { reason: 'control-error', errorCode: 'CONNECTION_FAILED' })
+    }, Math.max(15_000, intervalMs * 3))
+    ;(this.controlLivenessTimer as { unref?: () => void }).unref?.()
+  }
+  private clearControlLiveness(): void {
+    if (this.controlLivenessTimer !== undefined) clearTimeout(this.controlLivenessTimer)
+    this.controlLivenessTimer = undefined
   }
 }
 

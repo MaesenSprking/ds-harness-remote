@@ -648,8 +648,9 @@ export class HostServerConnection {
       }
       socket.onmessage = event => {
         if (settled || closing || this.socket !== socket) return
+        let preview: ReturnType<typeof decodeControl> | undefined
         try {
-          const preview = decodeControl(event.data, this.controlFrameLimits)
+          preview = decodeControl(event.data, this.controlFrameLimits)
           if (preview.type === 'error') {
             const payload = requireControlError(preview.payload)
             if (payload.code === 'AGENT_SHARE_REVOKED' && payload.connectionId !== undefined) {
@@ -664,6 +665,22 @@ export class HostServerConnection {
           }
         } catch {
           // Malformed frames are handled in order by messageQueue below.
+        }
+        // Heartbeat replies are connection-scoped and independent of the
+        // ordered logical-connection queue. A large Relay backlog or a stalled
+        // async handler must not delay the pong past the Server's deadline.
+        if (acknowledged && !closing && preview?.type === 'ping') {
+          const nonce = objectValue(preview.payload, 'nonce')
+          if (typeof nonce === 'string') {
+            this.lastActiveAt = Date.now()
+            armLiveness()
+            try {
+              this.sendControl('pong', { nonce })
+            } catch {
+              closeSocket(4009, 'heartbeat timeout')
+            }
+            return
+          }
         }
         messageQueue = messageQueue.then(async () => {
           if (settled || this.socket !== socket) return

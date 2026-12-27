@@ -80499,6 +80499,7 @@ var AdaptiveTransport = class extends BaseTransport {
   lease;
   recoveryTimer;
   recoveryOpeningTimer;
+  controlLivenessTimer;
   recoveryAttempt = 0;
   controlReady = false;
   offered = [];
@@ -80711,12 +80712,15 @@ var AdaptiveTransport = class extends BaseTransport {
         throw new Error("Adaptive control frames must be text JSON");
       const frame = decodeControlFrame(raw, this.controlFrameLimits);
       this.lastControlReceivedAt = Date.now();
+      if (this.controlReady)
+        this.armControlLiveness();
       if (frame.type === "hello.ack") {
         this.controlReady = true;
         const payload = frame.payload;
         if (payload.protocol !== PROTOCOL_VERSION)
           throw new Error("Server selected an unsupported protocol version");
         this.heartbeatIntervalMs = payload.heartbeatIntervalMs;
+        this.armControlLiveness();
         this.negotiatedCapabilities = acceptNegotiatedCapabilities(this.offered, payload.capabilities);
         this.controlFrameLimits = {
           maxControlFrameBytes: payload.maxControlFrameBytes,
@@ -81083,6 +81087,7 @@ var AdaptiveTransport = class extends BaseTransport {
     return this.dataMode === "relay" && this.isUpgradedLegActive?.() !== true;
   }
   controlLost(error62, diagnostic) {
+    this.clearControlLiveness();
     if (diagnostic.closeCode === 1013 && diagnostic.closeReason === "rediscover gateway") {
       this.endConnection(Object.assign(error62, { rediscoverGateway: true }), { ...diagnostic, rediscoverGateway: true });
       return;
@@ -81386,6 +81391,7 @@ var AdaptiveTransport = class extends BaseTransport {
     }
     const established = this.connectedAt !== void 0;
     this.controlReady = false;
+    this.clearControlLiveness();
     this.recoveryAttempt = 0;
     this.lease?.stop();
     this.lease = void 0;
@@ -81445,6 +81451,38 @@ var AdaptiveTransport = class extends BaseTransport {
     if (this.handshakeTimer !== void 0)
       clearTimeout(this.handshakeTimer);
     this.handshakeTimer = void 0;
+  }
+  /**
+   * Detect a control socket that receives nothing for three advertised
+   * heartbeat intervals. Self-hosted Servers do not advertise ControlLease,
+   * so without this timer a half-open Relay control socket can stay "open"
+   * indefinitely. On resume-capable deployments the existing lease decides
+   * whether a healthy data plane may be retained while control reconnects.
+   */
+  armControlLiveness() {
+    this.clearControlLiveness();
+    if (!this.controlReady)
+      return;
+    const intervalMs = typeof this.heartbeatIntervalMs === "number" && Number.isFinite(this.heartbeatIntervalMs) && this.heartbeatIntervalMs > 0 ? this.heartbeatIntervalMs : DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.controlLivenessTimer = setTimeout(() => {
+      this.controlLivenessTimer = void 0;
+      if (!this.controlReady)
+        return;
+      const failure5 = Object.assign(new Error("Control heartbeat timed out"), {
+        code: "CONNECTION_FAILED",
+        retryable: true
+      });
+      if (this.lease)
+        this.controlLost(failure5, { reason: "control-error" });
+      else
+        this.endConnection(failure5, { reason: "control-error", errorCode: "CONNECTION_FAILED" });
+    }, Math.max(15e3, intervalMs * 3));
+    this.controlLivenessTimer.unref?.();
+  }
+  clearControlLiveness() {
+    if (this.controlLivenessTimer !== void 0)
+      clearTimeout(this.controlLivenessTimer);
+    this.controlLivenessTimer = void 0;
   }
 };
 function adaptiveControlCloseError(event2) {
@@ -136478,8 +136516,9 @@ var HostServerConnection = class {
       };
       socket.onmessage = (event2) => {
         if (settled || closing || this.socket !== socket) return;
+        let preview;
         try {
-          const preview = decodeControl(event2.data, this.controlFrameLimits);
+          preview = decodeControl(event2.data, this.controlFrameLimits);
           if (preview.type === "error") {
             const payload = requireControlError(preview.payload);
             if (payload.code === "AGENT_SHARE_REVOKED" && payload.connectionId !== void 0) {
@@ -136493,6 +136532,19 @@ var HostServerConnection = class {
             }
           }
         } catch {
+        }
+        if (acknowledged && !closing && preview?.type === "ping") {
+          const nonce = objectValue(preview.payload, "nonce");
+          if (typeof nonce === "string") {
+            this.lastActiveAt = Date.now();
+            armLiveness();
+            try {
+              this.sendControl("pong", { nonce });
+            } catch {
+              closeSocket(4009, "heartbeat timeout");
+            }
+            return;
+          }
         }
         messageQueue = messageQueue.then(async () => {
           if (settled || this.socket !== socket) return;

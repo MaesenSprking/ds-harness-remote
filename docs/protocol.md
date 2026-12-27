@@ -709,6 +709,8 @@ TLS/WSS 保护到 Server 的链路，但不能替代本节 E2EE。
 `counter` 必须是 `0..Number.MAX_SAFE_INTEGER` 范围内的整数。自部署 Server 按连接和发送设备分别记录最近一次转发的 counter，只接受严格递增的值，允许有间隔。Noise frame 内部状态才是认证依据。
 `ciphertext` 必须是规范的无 padding Base64URL。
 
+在自部署 Server 的 Control WebSocket Relay 兼容路径上，Server 还必须按逻辑连接和发送方向隔离帧/字节预算与目的端背压。超出预算或目的端积压时只关闭该逻辑连接，不得通过关闭共享的 Host Control WebSocket 影响其他 Client。心跳回复不得排在串行业务处理之后；Host 与 Client 在连续 3 个协商心跳周期没有入站控制帧时必须重新建立连接，本地发送流量不能延长存活时间。独立 Relay 节点路径继续遵循各自的 attach 与心跳规则。
+
 Server 禁止解密、解析、缓存到数据库或记录 `ciphertext`。
 
 独立 Relay data WebSocket 使用同样的 v1 envelope，但连接建立后的第一帧必须是：

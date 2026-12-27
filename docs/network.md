@@ -224,6 +224,8 @@ Node Host 的控制连接和 Relay 数据连接按目标协议读取 `HTTP_PROXY
 
 Host 的 Control WebSocket 从 `initialDelayMs` 开始指数退避，每次在当次窗口的 50%–100% 内随机等待，窗口不超过 `maxDelayMs`（默认依次 2–4、4–8、8–16、15–30 秒）；连续在线 5 秒才重置 Host 的退避计数；WebRTC/Relay 控制恢复循环为 0–15 秒。单条逻辑 connection 断开时，Host 只清理对应的 Noise/RTC、pending RPC 与 stream，不影响其他已连接 Client。
 
+自部署 Server 的 Control WebSocket Relay 路径复用同一条 socket 承载心跳与密文，但 Server 按逻辑连接和发送设备分别计算 Relay 帧/字节预算。目的端出现背压或某个方向超出预算时，只关闭该逻辑 connection，不关闭承载多个 Client 的 Host Control WebSocket。Host 必须在串行业务处理队列之外即时回复心跳；Host 与 Client 在连续 3 个 `hello.ack` 协商的心跳周期内未收到任何入站控制帧时，会关闭当前连接并进入既有重连流程。仅本地发送流量不能延长心跳存活时间。
+
 业务连接断开后：
 
 1. 未完成 tunnel RPC 失败；

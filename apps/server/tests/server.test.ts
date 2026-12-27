@@ -143,6 +143,19 @@ async function handshake(ctx: Awaited<ReturnType<typeof connection>>) {
   initiator.readHandshake(fromBase64Url((await client.next('secure.handshake')).data))
   return { initiator, responder }
 }
+async function relayLink(
+  h: Awaited<ReturnType<typeof device>>,
+  host: Wire,
+  c: Awaited<ReturnType<typeof device>>,
+  client: Wire,
+) {
+  client.send('connect.request', { hostDeviceId: h.deviceId, preferredTransports: ['relay'] })
+  const incoming = await host.next('connect.incoming')
+  host.send('connect.accepted', { connectionId: incoming.connectionId })
+  const accepted = await client.next('connect.accepted')
+  await handshake({ h, c, host, client, connectionId: accepted.connectionId })
+  return accepted.connectionId as string
+}
 async function secureConnection() {
   const h = await device('host'), c = await device(), host = await socket(h)
   await host.next('hello.ack')
@@ -2381,6 +2394,114 @@ describe('stale link frame dropping and configurable rate limit', () => {
 
     const webDelete = await request(`/account/devices/${hostId}`, 'DELETE', undefined, accountToken)
     expect(webDelete.status).toBe(200)
+  })
+})
+
+describe('relay keepalive and per-connection backpressure isolation', () => {
+  it('keeps Control and other Relay links alive when one Host fans out frames across multiple link budgets', async () => {
+    await app.close()
+    await start(password, [], { maxFramesPerSec: 64 })
+    accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
+
+    const h = await device('host')
+    const cA = await device('client')
+    const cB = await device('client')
+    const hostWire = await socket(h)
+    const a = await socket(cA)
+    const b = await socket(cB)
+    await hostWire.next('hello.ack')
+    await a.next('hello.ack')
+    await b.next('hello.ack')
+    const linkA = await relayLink(h, hostWire, cA, a)
+    const linkB = await relayLink(h, hostWire, cB, b)
+
+    // Each logical connection stays below its own 64-frame budget, while the
+    // Host's combined outbound volume exceeds the old per-socket quota.
+    for (let i = 0; i < 40; i += 1) {
+      hostWire.send('relay', {
+        connectionId: linkA, targetDeviceId: cA.deviceId, counter: i, ciphertext: 'AQIDBA',
+      })
+      hostWire.send('relay', {
+        connectionId: linkB, targetDeviceId: cB.deviceId, counter: i, ciphertext: 'AQIDBA',
+      })
+    }
+
+    hostWire.send('ping', { nonce: 'host-survives-shared-burst' })
+    expect(await hostWire.next('pong')).toEqual({ nonce: 'host-survives-shared-burst' })
+    await vi.waitFor(() => expect(a.messages.filter(m => m.type === 'relay')).toHaveLength(40))
+    await vi.waitFor(() => expect(b.messages.filter(m => m.type === 'relay')).toHaveLength(40))
+    expect(app.gateway.links.has(linkA)).toBe(true)
+    expect(app.gateway.links.has(linkB)).toBe(true)
+    expect(hostWire.messages.filter(m => m.type === 'error')).toHaveLength(0)
+  })
+
+  it('drops only the logical connection and sender direction that exceeds its Relay quota', async () => {
+    await app.close()
+    await start(password, [], { maxFramesPerSec: 64 })
+    accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
+
+    const h = await device('host')
+    const cA = await device('client')
+    const cB = await device('client')
+    const hostWire = await socket(h)
+    const a = await socket(cA)
+    const b = await socket(cB)
+    await hostWire.next('hello.ack')
+    await a.next('hello.ack')
+    await b.next('hello.ack')
+    const linkA = await relayLink(h, hostWire, cA, a)
+    const linkB = await relayLink(h, hostWire, cB, b)
+
+    for (let i = 0; i < 65; i += 1) {
+      hostWire.send('relay', {
+        connectionId: linkA, targetDeviceId: cA.deviceId, counter: i, ciphertext: 'AQIDBA',
+      })
+    }
+    expect(await a.next('error')).toMatchObject({ code: 'RATE_LIMITED', connectionId: linkA })
+    await vi.waitFor(() => expect(app.gateway.links.has(linkA)).toBe(false))
+
+    // The Host socket and the unrelated logical connection remain usable.
+    hostWire.send('ping', { nonce: 'host-survives-link-quota' })
+    expect(await hostWire.next('pong')).toEqual({ nonce: 'host-survives-link-quota' })
+    hostWire.send('relay', {
+      connectionId: linkB, targetDeviceId: cB.deviceId, counter: 0, ciphertext: 'BAUGCA',
+    })
+    expect(await b.next('relay')).toMatchObject({ connectionId: linkB })
+    expect(app.gateway.links.has(linkB)).toBe(true)
+  })
+
+  it('drops only the Relay link whose destination is backpressured without disconnecting the Host Control socket', async () => {
+    const h = await device('host')
+    const cA = await device('client')
+    const cB = await device('client')
+    const hostWire = await socket(h)
+    const a = await socket(cA)
+    const b = await socket(cB)
+    await hostWire.next('hello.ack')
+    await a.next('hello.ack')
+    await b.next('hello.ack')
+    const linkA = await relayLink(h, hostWire, cA, a)
+    const linkB = await relayLink(h, hostWire, cB, b)
+    const hostPeer = app.gateway.peers.get(h.deviceId)!
+    Object.defineProperty(hostPeer.ws, 'bufferedAmount', { value: 5 * 1024 * 1024, configurable: true })
+
+    try {
+      a.send('relay', {
+        connectionId: linkA, targetDeviceId: h.deviceId, counter: 0, ciphertext: 'AQIDBA',
+      })
+      expect(await a.next('error')).toMatchObject({ code: 'SLOW_CONSUMER', connectionId: linkA })
+      await vi.waitFor(() => expect(app.gateway.links.has(linkA)).toBe(false))
+    } finally {
+      delete (hostPeer.ws as unknown as { bufferedAmount?: number }).bufferedAmount
+    }
+
+    expect(app.gateway.peers.get(h.deviceId)).toBe(hostPeer)
+    hostWire.send('ping', { nonce: 'host-survives-relay-backpressure' })
+    expect(await hostWire.next('pong')).toEqual({ nonce: 'host-survives-relay-backpressure' })
+    b.send('relay', {
+      connectionId: linkB, targetDeviceId: h.deviceId, counter: 0, ciphertext: 'BAUGCA',
+    })
+    expect(await hostWire.next('relay')).toMatchObject({ connectionId: linkB })
   })
 })
 

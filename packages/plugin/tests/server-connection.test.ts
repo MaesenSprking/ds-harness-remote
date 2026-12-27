@@ -2561,6 +2561,62 @@ it('completes watchdog reconnect and stop even when an async control frame handl
   }
 })
 
+it('answers a control heartbeat immediately while an earlier logical-connection handler is stalled', async () => {
+  vi.useFakeTimers()
+  const sockets: FakeWebSocket[] = []
+  const api = {
+    baseUrl: 'https://dsh.r2049.cn',
+    forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
+    authenticate: vi.fn(async () => ({ accessToken: 'access-token' })),
+    deviceFor: vi.fn(() => new Promise(() => {})),
+  } as unknown as HostServerApi
+  const server = new HostServerConnection(
+    { ...config(), reconnect: { enabled: true, initialDelayMs: 10, maxDelayMs: 100, jitter: 0 } },
+    { schemaVersion: 1, deviceId: 'host-ping-priority', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
+    { trustedPeer: () => undefined } as unknown as IdentityStore,
+    api,
+    { close: vi.fn(async () => undefined) } as unknown as ConnectionController,
+    logger(),
+    () => {
+      const socket = new FakeWebSocket()
+      sockets.push(socket)
+      return socket
+    },
+  )
+  try {
+    server.start()
+    await vi.advanceTimersByTimeAsync(0)
+    sockets[0]!.open()
+    sockets[0]!.receive(createControlFrame('hello.ack', helloAck('ping-priority-1')))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(server.isOnline()).toBe(true)
+
+    // This handler stays pending on deviceFor and blocks messageQueue.
+    const clientKeys = generateKeyPair()
+    sockets[0]!.receive(createControlFrame('connect.incoming', {
+      connectionId: 'conn-ping-priority',
+      clientDeviceId: 'client-ping-priority',
+      clientIdentityKey: clientKeys.publicKey,
+      authorization: 'account',
+      preferredTransports: ['relay'],
+    }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.deviceFor).toHaveBeenCalledTimes(1)
+
+    sockets[0]!.receive(createControlFrame('ping', { nonce: 'ping-behind-stalled-queue' }))
+    expect(JSON.parse(sockets[0]!.sent.at(-1)!)).toMatchObject({
+      type: 'pong',
+      payload: { nonce: 'ping-behind-stalled-queue' },
+    })
+    expect(server.isOnline()).toBe(true)
+  } finally {
+    await server.stop()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  }
+})
+
 it('automatically recovers from a stalled CONNECTING upgrade or stalled 4002 credential refresh, and disposes late-opening abandoned sockets', async () => {
   vi.useFakeTimers()
   const sockets: FakeWebSocket[] = []

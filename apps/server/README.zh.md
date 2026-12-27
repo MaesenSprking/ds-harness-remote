@@ -144,6 +144,8 @@ node --env-file=.env dist/main.js
 
 公网使用 HTTPS 反向代理，并将 `DSH_SERVER_PUBLIC_URL` 设为实际域名；代理需支持 `/ws/v1/connect` 的 WebSocket Upgrade，空闲超时大于 75 秒。
 
+Relay 密文仍复用该 Control WebSocket。Server 按逻辑连接和发送方向分别限制 Relay 帧与字节，并在目的端积压时只关闭对应逻辑连接，避免一条 Relay 连接繁忙或卡住时连带断开 Host 控制连接和其他 Client。Host 在串行业务队列之外即时回复心跳，Host 与 Client 在连续 3 个协商心跳周期没有收到入站控制帧时会按既有策略重建连接；仅本地发送流量不能延长存活时间。
+
 ## 可选的独立 P2P 信令
 
 默认关闭。只在需要为两个外部客户端提供打洞服务时，在 `.env` 中设置 `DSH_SERVER_P2P_ENABLED=1`，并让反向代理转发 `/ws/v1/p2p` 的 WebSocket Upgrade。此开关不影响原有 `/ws/v1/connect` 和 DSH 的 WebRTC、TURN、Relay。独立接口只使用 `DSH_SERVER_STUN_URLS`，留空时仅使用本机候选。浏览器的 Origin 必须匹配 `DSH_SERVER_PUBLIC_URL`。

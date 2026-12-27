@@ -894,6 +894,40 @@ describe('AdaptiveTransport capability negotiation', () => {
     })
   })
 
+  it('fails closed after three silent heartbeat intervals on a self-hosted Relay even while locally sending', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-09-29T03:00:00.000Z'))
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    const closed = vi.fn()
+    const disconnected = vi.fn()
+    const transport = createAdaptiveTransport({ onDisconnect: disconnected })
+    transport.onClose(closed)
+    const connecting = transport.connect()
+    const socket = FakeWebSocket.latest!
+    socket.open()
+    socket.receive(helloAck({ capabilities: ['transport.relay'] }))
+    await Promise.resolve()
+    socket.receive(createControlFrame('connect.accepted', { connectionId: 'connection-silent' }))
+    await connecting
+
+    // Local outbound traffic is not evidence that the Server can still reach us.
+    await vi.advanceTimersByTimeAsync(50_000)
+    await transport.send(new Uint8Array([1, 2, 3]))
+    await vi.advanceTimersByTimeAsync(24_999)
+    expect(closed).not.toHaveBeenCalled()
+    expect(socket.readyState).toBe(FakeWebSocket.OPEN)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(closed).toHaveBeenCalledOnce()
+    expect(disconnected).toHaveBeenCalledWith(expect.objectContaining({
+      reason: 'control-error',
+      errorCode: 'CONNECTION_FAILED',
+    }))
+    expect(socket.readyState).toBe(3)
+    await transport.close()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('updates receive activity for an ordinary control frame', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-09-29T02:00:00.000Z'))
