@@ -1,0 +1,239 @@
+name: Server Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/server-release.yml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'tsconfig.base.json'
+      - 'apps/server/**'
+      - 'packages/protocol/**'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/server-release.yml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'tsconfig.base.json'
+      - 'apps/server/**'
+      - 'packages/protocol/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-container-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify server build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9.15.4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check server and protocol
+        run: pnpm check
+
+      - name: Build server and protocol
+        run: pnpm build
+
+  publish:
+    name: Build image, tag, and publish release
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE_BASE: ghcr.io/${{ github.repository_owner }}/ds-harness-remote/server
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version, tag, and image name
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./apps/server/package.json').version")"
+          short_sha="${GITHUB_SHA:0:7}"
+          image="$(printf '%s' "$IMAGE_BASE" | tr '[:upper:]' '[:lower:]')"
+          tag="server-v${version}-fork.${GITHUB_RUN_NUMBER}.${short_sha}"
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "short_sha=${short_sha}"
+            echo "image=${image}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing ${image}:${tag}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push multi-platform image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.title=ds-harness-remote-server-fork
+            org.opencontainers.image.description=Self-hosted Server-only fork of ds-harness-remote
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=ds-harness-remote-server
+          cache-to: type=gha,mode=max,scope=ds-harness-remote-server
+
+      - name: Export loadable image archives
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          for arch in amd64 arm64; do
+            docker pull --platform "linux/${arch}" "${IMAGE}:${TAG}"
+            docker save "${IMAGE}:${TAG}" | gzip -c \
+              > "release/ds-harness-remote-${TAG}-linux-${arch}.tar.gz"
+          done
+          (
+            cd release
+            sha256sum ./*.tar.gz > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Create Git tag
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if existing_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq .object.sha 2>/dev/null)"; then
+            if [ "$existing_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag ${TAG} already exists at ${existing_sha}, expected ${GITHUB_SHA}."
+              exit 1
+            fi
+            echo "Reusing existing tag ${TAG} at ${GITHUB_SHA}."
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f "ref=refs/tags/${TAG}" \
+              -f "sha=${GITHUB_SHA}" \
+              > /dev/null
+            echo "Created tag ${TAG} at ${GITHUB_SHA}."
+          fi
+
+      - name: Build release notes
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Container image"
+            echo
+            echo "- GHCR image: \`${IMAGE}:${TAG}\`"
+            echo "- Multi-platform digest: \`${DIGEST}\`"
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- Other tags: \`latest\`, \`sha-${SHORT_SHA}\`"
+            echo
+            echo '```bash'
+            echo "docker pull ${IMAGE}:${TAG}"
+            echo '```'
+            echo
+            echo "## Offline image archives"
+            echo
+            echo "Download the archive matching the server architecture, then load it:"
+            echo
+            echo '```bash'
+            echo "docker load -i ds-harness-remote-${TAG}-linux-amd64.tar.gz"
+            echo '```'
+            echo
+            echo "Both archives contain the image tagged \`${IMAGE}:${TAG}\`. To run that exact image with this repository's Compose file, set \`DSH_SERVER_IMAGE_TAG=${TAG}\` in \`.env\` and run \`docker compose up -d --no-build server\`."
+            echo
+            echo "Verify downloads with the attached \`SHA256SUMS\` file."
+            echo
+            echo "See the [Docker deployment guide](https://github.com/${GITHUB_REPOSITORY}/blob/main/README.md#docker-部署)."
+            echo
+            echo "## Changes"
+            echo
+            previous_tag="$(git tag --list 'server-v*-fork.*' --sort=-v:refname | grep -vxF "$TAG" | head -n 1 || true)"
+            if [ -n "$previous_tag" ] && git merge-base --is-ancestor "$previous_tag" "$GITHUB_SHA"; then
+              echo "Changes since ${previous_tag}:"
+              echo
+              git log --max-count=30 --format='- %s (%h)' "${previous_tag}..${GITHUB_SHA}"
+            else
+              echo "Recent commits:"
+              echo
+              git log --max-count=15 --format='- %s (%h)' "$GITHUB_SHA"
+            fi
+          } > release-body.md
+          cat release-body.md
+
+      - name: Create or update GitHub Release
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          title="DSH Remote Server ${TAG#server-}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+            gh release edit "$TAG" --title "$title" --notes-file release-body.md --latest
+          else
+            gh release create "$TAG" release/* \
+              --verify-tag \
+              --title "$title" \
+              --notes-file release-body.md \
+              --latest
+          fi

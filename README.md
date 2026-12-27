@@ -37,6 +37,41 @@ docker compose up -d --build
 - 公网部署请使用 HTTPS 反向代理，将 `DSH_SERVER_PUBLIC_URL` 设为实际访问的 origin，并转发 `/ws/v1/connect` 的 WebSocket Upgrade。代理空闲超时应大于 75 秒。
 - 数据保存在 `server-data` 卷的 `/data` 中。升级前先备份；不要执行 `docker compose down -v`。
 
+## 自动构建与发布
+
+推送涉及 Server 或协议源码的提交到 `main` 后，[Server Build and Release](.github/workflows/server-release.yml) 会自动执行：
+
+1. 使用 Node.js 22 和 pnpm 9.15.4 安装依赖，执行 `pnpm check` 和 `pnpm build`。
+2. 构建 `linux/amd64`、`linux/arm64` 镜像，推送到 `ghcr.io/maesensprking/ds-harness-remote/server`，同时打上 `latest`、`sha-<短提交>` 和版本标签。
+3. 创建 Git 标签 `server-v<apps/server 的版本>-fork.<运行编号>.<短提交>`，并发布 GitHub Release。
+4. 在 Release 中附加两个架构的 `docker load` 镜像压缩包和 `SHA256SUMS`。
+
+Pull request 只运行类型检查和编译，不会推送镜像或创建 Release；也可以在 Actions 页面手动触发 `Server Build and Release`。标签带有 `server-` 前缀，与从上游继承的 `v*` 标签区分。当前 Server 包版本是 `0.5.21`，首次自动标签形如 `server-v0.5.21-fork.1.<短提交>`。
+
+### 使用已发布镜像
+
+[compose.yaml](compose.yaml) 保留本地 `build`，同时支持通过 `DSH_SERVER_IMAGE_TAG` 指定已发布镜像。默认使用 `latest`，可拉取并启动：
+
+```bash
+docker compose pull server
+docker compose up -d --no-build server
+```
+
+生产部署建议在 `.env` 中固定版本，升级时再修改：
+
+```dotenv
+DSH_SERVER_IMAGE_TAG=server-v0.5.21-fork.1.<短提交>
+```
+
+需要离线安装时，从对应 GitHub Release 下载服务器架构的 `ds-harness-remote-server-*.tar.gz`，加载后使用相同变量启动：
+
+```bash
+docker load -i ds-harness-remote-<标签>-linux-amd64.tar.gz
+docker compose up -d --no-build server
+```
+
+继续使用 `docker compose up -d --build` 会基于当前工作树重新构建本地镜像，适合开发验证。
+
 ## 本地构建
 
 需要 Node.js 22 和 pnpm 9.15.4：
