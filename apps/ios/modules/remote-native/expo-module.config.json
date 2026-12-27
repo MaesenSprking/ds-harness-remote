@@ -1,4 +1,0 @@
-{
-  "platforms": ["apple"],
-  "apple": { "modules": ["RemoteChaChaPolyModule", "RemoteX25519Module", "RemoteLiveActivityModule", "RemoteHeifModule", "RemoteFileExportModule", "RemoteHardwareEnterModule", "RemoteSelectionModule"] }
-}
