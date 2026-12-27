@@ -18,6 +18,8 @@
 - Relay 转发使用独立的高水位控制；慢消费者通知不会反过来触发 Host 断线。
 - Host 在串行业务处理队列之外即时回复心跳，避免 Relay 大流量或卡住的异步处理延迟 pong。
 - Client 增加基于 `hello.ack` 协商心跳周期的入站静默看门狗；连续 3 个周期没有入站控制帧时重建连接。仅本地发送流量不续期，自部署 Server 没有 `ControlLease` 也可检测半开连接。
+- 移动数据切网后旧 Control WebSocket 可能暂时半开；新连接请求遇到旧的 pending 连接配额时，会淘汰超过客户端握手预算的 pending 连接并继续，不再让后续 `connect.request` 持续被 `RATE_LIMITED` 拒绝。近期并发竞速仍受每设备/每 Host 3 个 pending 的上限保护。
+- 补充 `connect.request`、Host 接受/拒绝、pending 超时和配额拒绝的结构化日志，便于定位移动数据下连接建立的阻塞点。
 - 未引入独立 Relay 节点，Relay 仍通过 Control WebSocket 转发 Noise 密文。
 
 ## Docker 部署

@@ -61,6 +61,13 @@ type HostAttentionState = { digest?: AttentionDigest; lastRevision: number; toke
 const MAX_CLIENT_SOCKETS_PER_DEVICE = 16
 const MAX_CLIENT_LINKS_PER_DEVICE = 16
 const MAX_PROVISIONAL_LINKS_PER_PAIR = 3
+/**
+ * A mobile client can lose its old TCP path before the Server's heartbeat
+ * notices. When a new attempt hits the provisional-link cap, replace pending
+ * links older than the client's own connect budget instead of rejecting the
+ * fresh attempt forever. Recent parallel probes retain the strict cap.
+ */
+const PROVISIONAL_LINK_REPLACE_AFTER_MS = 8_000
 
 /** Keep tombstones long enough for late in-flight frames to drain without CONNECTION_NOT_FOUND storms. */
 const DROPPED_LINK_TTL_MS = 300_000
@@ -254,7 +261,16 @@ export class Gateway {
         this.send(peer, createControlFrame('ping', { nonce }))
       }
       for (const link of this.links.values()) {
-        if (link.stage !== 'ready' && Date.now() - link.created > 30_000) this.drop(link, 'CONNECTION_FAILED')
+        if (link.stage !== 'ready' && Date.now() - link.created > 30_000) {
+          this.logger.warn('ws_connect_pending_timeout', {
+            peerId: link.clientPeer.id,
+            hostId: link.hostPeer.id,
+            connectionId: link.id,
+            stage: link.stage,
+            ageMs: Date.now() - link.created,
+          })
+          this.drop(link, 'CONNECTION_FAILED')
+        }
       }
       this.pruneDroppedLinks(Date.now())
     }, this.heartbeatIntervalMs)
@@ -758,6 +774,10 @@ export class Gateway {
       const targetDevice = this.store.getRaw(request.hostDeviceId)
       if (targetDevice && !this.store.membershipFor(peer.id, request.hostDeviceId)) {
         // No connectionId yet. Throwing here would close the Client's other Host links.
+        this.logger.info('ws_connect_membership_required', {
+          peerId: peer.id,
+          hostId: request.hostDeviceId,
+        })
         this.send(peer, createControlFrame('error', { code: 'MEMBERSHIP_REQUIRED', message: 'MEMBERSHIP_REQUIRED', retryable: false }))
         return
       }
@@ -773,7 +793,14 @@ export class Gateway {
         this.disconnect(candidateHost.id, 'CONNECTION_FAILED')
       }
       const host = this.peers.get(request.hostDeviceId)
-      if (!targetDevice || !host || host.role !== 'host') { this.send(peer, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true })); return }
+      if (!targetDevice || !host || host.role !== 'host') {
+        this.logger.info('ws_connect_host_offline', {
+          peerId: peer.id,
+          hostId: request.hostDeviceId,
+        })
+        this.send(peer, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true }))
+        return
+      }
       this.store.get(host.id)
       if (!request.preferredTransports.includes('relay') || !peer.capabilities.includes('transport.relay') || !host.capabilities.includes('transport.relay')) throw new ApiError('CAPABILITY_NOT_SUPPORTED')
       // The link coordinates only transports both peers actually advertised;
@@ -783,6 +810,7 @@ export class Gateway {
         peer.capabilities.includes(`transport.${transport}`) && host.capabilities.includes(`transport.${transport}`))
       if (preferredTransports.length === 0) throw new ApiError('CAPABILITY_NOT_SUPPORTED')
       const isModernHost = host.modern
+      const now = Date.now()
       const shouldDrop = (existing: Link) =>
         existing.host === host.id && (existing.clientPeer === peer || !isModernHost)
       let clientLinkCount = 0
@@ -796,9 +824,49 @@ export class Gateway {
           if (isModernHost && existing.host === host.id && existing.stage !== 'ready') provisionalPairCount += 1
         }
       }
+      if (isModernHost
+        && (clientLinkCount >= MAX_CLIENT_LINKS_PER_DEVICE
+          || provisionalPairCount >= MAX_PROVISIONAL_LINKS_PER_PAIR
+          || survivingLinkCount >= 256)) {
+        // Mobile handovers and restarts can leave a previous control socket
+        // half-open until the heartbeat expires. Such a pending link must not
+        // block every newer connection request from the same device. Evict
+        // only old pending links for this client/Host pair; recent parallel
+        // probes and established links keep their existing protections.
+        const replaceable = [...this.links.values()]
+          .filter(existing => !shouldDrop(existing)
+            && existing.host === host.id
+            && existing.client === peer.id
+            && existing.stage !== 'ready'
+            && now - existing.created >= PROVISIONAL_LINK_REPLACE_AFTER_MS)
+          .sort((left, right) => left.created - right.created)
+        for (const existing of replaceable) {
+          if (clientLinkCount < MAX_CLIENT_LINKS_PER_DEVICE
+            && provisionalPairCount < MAX_PROVISIONAL_LINKS_PER_PAIR
+            && survivingLinkCount < 256) break
+          clientLinkCount -= 1
+          provisionalPairCount -= 1
+          survivingLinkCount -= 1
+          this.logger.warn('ws_connect_provisional_replaced', {
+            peerId: peer.id,
+            hostId: host.id,
+            connectionId: existing.id,
+            ageMs: now - existing.created,
+          })
+          this.drop(existing, 'CONNECTION_REPLACED')
+        }
+      }
       if (clientLinkCount >= MAX_CLIENT_LINKS_PER_DEVICE
         || (isModernHost && provisionalPairCount >= MAX_PROVISIONAL_LINKS_PER_PAIR)
         || survivingLinkCount >= 256) {
+        this.logger.warn('ws_connect_rate_limited', {
+          peerId: peer.id,
+          hostId: host.id,
+          preferredTransports,
+          clientLinkCount,
+          provisionalPairCount,
+          survivingLinkCount,
+        })
         throw new ApiError('RATE_LIMITED')
       }
       for (const old of [...this.links.values()]) {
@@ -822,6 +890,12 @@ export class Gateway {
         iceCandidates: 0,
       }
       this.links.set(link.id, link)
+      this.logger.info('ws_connect_requested', {
+        peerId: peer.id,
+        hostId: host.id,
+        connectionId: link.id,
+        preferredTransports: link.preferredTransports,
+      })
       this.send(host, createControlFrame('connect.incoming', {
         connectionId: link.id,
         clientDeviceId: peer.id,
@@ -848,12 +922,24 @@ export class Gateway {
       if (peer !== link.hostPeer || link.stage !== 'pending') throw new ApiError('INVALID_MESSAGE')
       // Only the gateway can select the probe for this pair.
       if ('fastLan' in p) throw new ApiError('INVALID_MESSAGE')
+      const ageMs = Date.now() - link.created
+      const fields = {
+        peerId: link.clientPeer.id,
+        hostId: link.hostPeer.id,
+        connectionId: link.id,
+        ageMs,
+      }
       if (frame.type === 'connect.rejected') {
         this.links.delete(link.id)
         this.recordDroppedLink(link)
+        this.logger.info('ws_connect_rejected', {
+          ...fields,
+          ...(safeText(p.code) === undefined ? {} : { code: safeText(p.code) }),
+        })
         this.send(other, frame)
       } else {
         link.stage = 'accepted'
+        this.logger.info('ws_connect_accepted', fields)
         this.send(other, createControlFrame('connect.accepted', {
           ...p, ...(peer.modern && { parallelConnections: true }), ...(link.fastLan && { fastLan: true }),
         }))
