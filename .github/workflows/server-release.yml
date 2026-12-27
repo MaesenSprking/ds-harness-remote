@@ -60,11 +60,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Type-check server and protocol
-        run: pnpm check
-
       - name: Build server and protocol
         run: pnpm build
+
+      # The server imports the protocol package's emitted declarations.
+      - name: Type-check server and protocol
+        run: pnpm check
 
   publish:
     name: Build image, tag, and publish release
