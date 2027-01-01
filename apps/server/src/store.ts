@@ -127,6 +127,9 @@ export class Store {
   private writeQueue: Promise<void> = Promise.resolve()
   private touchTimer: ReturnType<typeof setTimeout> | undefined
   private touchDirty = false
+  private persistHealthy = true
+  private lastPersistErrorAt?: number
+  private lastPersistSuccessAt = Date.now()
   onInvalidate: (id: string) => void = () => {}
   onRevokePair: (hostId: string, clientId: string) => void = () => {}
   onPersistError: (error: unknown) => void = error => {
@@ -159,6 +162,15 @@ export class Store {
     const tmp = `${this.file}.tmp`
     writeFileSync(tmp, JSON.stringify(this.state), { mode: 0o600 })
     renameSync(tmp, this.file)
+    this.persistHealthy = true
+    this.lastPersistSuccessAt = Date.now()
+  }
+  persistenceStatus(): { healthy: boolean; lastErrorAt?: number; lastSuccessAt: number } {
+    return {
+      healthy: this.persistHealthy,
+      ...(this.lastPersistErrorAt === undefined ? {} : { lastErrorAt: this.lastPersistErrorAt }),
+      lastSuccessAt: this.lastPersistSuccessAt,
+    }
   }
   private save(snapshot?: SaveSnapshot, options?: SaveOptions): Promise<void> {
     return this.saveAsync(snapshot, options)
@@ -227,7 +239,11 @@ export class Store {
       const tmp = `${this.file}.tmp`
       await writeFile(tmp, payload, { mode: 0o600 })
       await rename(tmp, this.file)
+      this.persistHealthy = true
+      this.lastPersistSuccessAt = Date.now()
     } catch (error) {
+      this.persistHealthy = false
+      this.lastPersistErrorAt = Date.now()
       if (hadPendingTouch) {
         this.touchDirty = true
         if (hadPendingTimer && !options?.fromTouchTimer) this.scheduleTouchFlush()

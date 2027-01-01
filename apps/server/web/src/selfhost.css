@@ -13,6 +13,20 @@
 .selfhost-device-name { display: inline-block; max-width: 240px; overflow-wrap: anywhere; }
 .selfhost-caption { margin-top: 20px; }
 
+/* Diagnostics */
+.diag-overall { margin-bottom: 20px; }
+.diag-stats { margin-bottom: 16px; }
+.hosts-page > .diag-stats + .page-card,
+.hosts-page > .page-card + .page-card { margin-top: 16px; }
+.diag-check-list { display: grid; gap: 16px; }
+.diag-check-item { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 10px; align-items: start; }
+.diag-check-item > div { min-width: 0; }
+.diag-check-icon { margin-top: 3px; font-size: 18px; }
+.diag-check-icon.is-pass { color: #16a34a; }
+.diag-check-icon.is-warn { color: #d97706; }
+.diag-check-icon.is-fail { color: #cf222e; }
+.diag-check-icon.is-info { color: #1677ff; }
+
 /* Home */
 
 .site-shell {

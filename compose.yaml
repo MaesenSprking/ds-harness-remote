@@ -1,6 +1,6 @@
 services:
   server:
-    image: ghcr.io/maesensprking/ds-harness-remote/server:${DSH_SERVER_IMAGE_TAG:-latest}
+    image: ${DSH_SERVER_IMAGE_REPO:-ghcr.io/maesensprking/ds-harness-remote/server}:${DSH_SERVER_IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: Dockerfile

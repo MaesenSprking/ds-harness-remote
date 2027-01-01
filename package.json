@@ -8,7 +8,10 @@
   },
   "scripts": {
     "build": "pnpm --filter @ds-harness-remote/protocol build && pnpm --filter @ds-harness-remote/server build",
-    "check": "pnpm --filter @ds-harness-remote/protocol check && pnpm --filter @ds-harness-remote/server check"
+    "check": "pnpm --filter @ds-harness-remote/protocol check && pnpm --filter @ds-harness-remote/server check",
+    "test": "pnpm --filter @ds-harness-remote/protocol build && pnpm --filter @ds-harness-remote/server build && pnpm --filter @ds-harness-remote/server test && node --test scripts/tests/*.test.mjs",
+    "deploy": "node scripts/deploy.mjs",
+    "sync:upstream": "node scripts/sync-upstream.mjs"
   },
   "pnpm": {
     "overrides": {

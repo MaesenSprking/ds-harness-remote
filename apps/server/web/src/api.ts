@@ -4,6 +4,44 @@ export interface Device {
   clientVersion: string; harnessVersion?: string; online: boolean; lastSeenAt?: number;
 }
 export interface DeviceList { items: Device[]; serverUrl: string; transport: string }
+export type DiagnosticCheckStatus = 'pass' | 'info' | 'warn' | 'fail'
+export interface DiagnosticCheck {
+  id: string; title: string; status: DiagnosticCheckStatus; detail: string
+}
+export interface DiagnosticPeer {
+  id: string; name: string; role: 'host' | 'client'; version: string; modern: boolean;
+  capabilities: string[]; lastPongAgeMs: number; pendingHeartbeats: number;
+  bufferedAmount: number; socketState: string
+}
+export interface DiagnosticRate { windowStart: number; frames: number; bytes: number }
+export interface DiagnosticLink {
+  id: string; host: { id: string; name: string }; client: { id: string; name: string };
+  stage: 'pending' | 'accepted' | 'handshake' | 'ready'; selectedTransport?: string;
+  preferredTransports: string[]; ageMs: number; fastLan: boolean; iceCandidates: number;
+  hostRelayCounter: number | null; clientRelayCounter: number | null;
+  hostRelayRate: DiagnosticRate | null; clientRelayRate: DiagnosticRate | null
+}
+export interface ConnectionDiagnostics {
+  generatedAt: number; version: string;
+  summary: {
+    status: 'healthy' | 'degraded' | 'unhealthy'; hostsOnline: number; clientsOnline: number;
+    totalLinks: number; readyLinks: number; pendingLinks: number; warnings: number; failures: number
+  };
+  checks: DiagnosticCheck[];
+  server: {
+    publicUrl: string; version: string; node: string; uptimeSeconds: number;
+    transportMode: 'webrtc+relay' | 'relay'; webrtcEnabled: boolean; p2pEnabled: boolean;
+    turnEnabled: boolean; pairingEnabled: boolean; trustedProxyConfigured: boolean;
+    heartbeatIntervalMs: number; heartbeatDisconnectMs: number; helloTimeoutMs: number;
+    maxFramesPerSec: number; maxUploadBytes: number | null;
+    ice: { stunCount: number; turnCount: number; turnTtlSeconds: number };
+    refreshPolicy: { sliding: boolean; maxLifetimeDays?: number };
+    persistence: { healthy: boolean; lastErrorAt?: number; lastSuccessAt: number };
+    droppedLinks: number
+  };
+  peers: DiagnosticPeer[];
+  links: DiagnosticLink[]
+}
 export class RequestError extends Error {
   constructor(message: string, readonly status: number) { super(message) }
 }

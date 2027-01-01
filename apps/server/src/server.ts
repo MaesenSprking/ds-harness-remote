@@ -20,6 +20,7 @@ import {
 import { P2pSignaling } from './p2p.js'
 import { fileP2pHistory, type P2pHistory } from './p2p-history.js'
 import { AttentionWebhookDispatcher, type AttentionWebhookOptions } from './attention-webhook.js'
+import { evaluateConnectionDiagnostics } from './diagnostics.js'
 import { buildIceServers, parseIceConfig, type IceConfig } from './ice.js'
 import { Logger, type LogLevel } from './logger.js'
 import {
@@ -114,6 +115,16 @@ export type { GatewayTimingOptions, NormalizedGatewayOptions } from './config.js
 
 const loginSchema = z.object({ email: z.string().min(1).max(254), password: z.string().min(1).max(1024) }).strict()
 const publicDir = fileURLToPath(new URL('../dist/public/', import.meta.url))
+function readServerVersion(): string {
+  try {
+    const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown }
+    return typeof manifest.version === 'string' && manifest.version.length > 0
+      ? `self-hosted/${manifest.version}`
+      : 'self-hosted/unknown'
+  } catch {
+    return 'self-hosted/unknown'
+  }
+}
 function readAssets(): Map<string, Buffer> {
   if (!existsSync(publicDir)) return new Map()
   const assets = new Map<string, Buffer>()
@@ -203,6 +214,8 @@ export function createRemoteServer(config: Config) {
     ? { enabled: config.devicePairing }
     : (config.devicePairing ?? {})
   const pairingEnabled = pairingCfg.enabled !== false
+  const serverVersion = readServerVersion()
+  const startedAt = Date.now()
   const store = new Store(config.dataFile, config.account.trim(), config.password, pairingEnabled, config.refreshPolicy)
   const assets = readAssets()
   const sessions = new Map<string, number>()
@@ -271,6 +284,7 @@ export function createRemoteServer(config: Config) {
     webrtcFallbackTimeoutMs: config.webrtcFallbackTimeoutMs,
     maxUploadBytes: config.maxUploadBytes,
     webrtcEnabled: config.webrtcEnabled,
+    serverVersion,
     maxFramesPerSec: normalizeMaxFramesPerSec(config.maxFramesPerSec),
     logLevel: config.logLevel,
     logger: logger.child('gateway'),
@@ -307,7 +321,7 @@ export function createRemoteServer(config: Config) {
     const staticAsset = path.startsWith('/assets/') || ['/icon.png', '/brand-whale.webp', '/landing-atmosphere.webp'].includes(path)
     // SPA fallback: any GET that is not API / WebSocket / health-check returns index.html.
     // Without this, refreshing a client route such as /app/remote hits the unknown-method branch and yields METHOD_NOT_FOUND.
-    const spaRoute = method === 'GET' && !staticAsset && !path.startsWith('/api/') && !path.startsWith('/ws/') && !['/health', '/healthz', '/ready'].includes(path)
+    const spaRoute = method === 'GET' && !staticAsset && !path.startsWith('/api/') && !path.startsWith('/ws/') && !['/health', '/healthz', '/ready', '/readyz'].includes(path)
     if (method === 'GET' && (spaRoute || staticAsset)) {
       const name = staticAsset ? path.slice(1) : 'index.html'
       const asset = assets.get(name)
@@ -317,7 +331,17 @@ export function createRemoteServer(config: Config) {
       res.setHeader('Content-Type', contentType)
       res.end(asset); return
     }
-    if (method === 'GET' && (path === '/health' || path === '/healthz' || path === '/ready')) { json(res, 200, { status: 'ok' }); return }
+    if (method === 'GET' && (path === '/health' || path === '/healthz')) {
+      json(res, 200, { status: 'ok', version: serverVersion }); return
+    }
+    if (method === 'GET' && (path === '/ready' || path === '/readyz')) {
+      const persistence = store.persistenceStatus()
+      json(res, persistence.healthy ? 200 : 503, {
+        status: persistence.healthy ? 'ready' : 'degraded',
+        version: serverVersion,
+        persistence,
+      }); return
+    }
     const client = clientAddress(req, trustedProxyIps)
     rate(`api:${client}`, 240)
     if (method === 'GET' && path === '/api/v1/auth/oauth/providers') {
@@ -406,6 +430,26 @@ export function createRemoteServer(config: Config) {
       json(res, 200, { ...profile(), token: value, expiresAt }); return
     }
     if (method === 'GET' && path === '/api/v1/auth/me') { accountAuth(req); json(res, 200, profile()); return }
+    if (method === 'GET' && path === '/api/v1/diagnostics') {
+      accountAuth(req)
+      const snapshot = gateway.snapshot()
+      const refreshPolicy = config.refreshPolicy ?? { sliding: false }
+      json(res, 200, evaluateConnectionDiagnostics({
+        snapshot,
+        publicUrl: url,
+        version: serverVersion,
+        nodeVersion: process.version,
+        uptimeSeconds: (Date.now() - startedAt) / 1000,
+        trustedProxyConfigured: trustedProxyIps.size > 0,
+        persistence: store.persistenceStatus(),
+        pairingEnabled,
+        p2pEnabled: config.p2p?.enabled === true,
+        refreshPolicy,
+        ice,
+        nameForDevice: deviceId => store.getRaw(deviceId)?.descriptor.name ?? deviceId,
+      }))
+      return
+    }
     if (method === 'POST' && path === '/api/v1/auth/logout') {
       sessions.delete(hash(token(req))); res.setHeader('Set-Cookie', cookie('', 0)); json(res, 200, { status: 'ok' }); return
     }
@@ -538,7 +582,7 @@ export function createRemoteServer(config: Config) {
     throw new ApiError('METHOD_NOT_FOUND', 404)
   }
   return {
-    server, store, gateway, logger,
+    server, store, gateway, logger, version: serverVersion,
     close: async () => {
       attentionWebhook?.close()
       gateway.close()

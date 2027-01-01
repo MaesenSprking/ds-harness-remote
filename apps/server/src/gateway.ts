@@ -35,6 +35,8 @@ export interface GatewayOptions extends GatewayTimingOptions {
   /** Allow WebRTC transports on the main Control connection. */
   webrtcEnabled?: boolean
   webrtcFallbackTimeoutMs?: number
+  /** Version reported in hello.ack and diagnostics. */
+  serverVersion?: string
   /** Optional TURN/Relay file-transfer limit handed to the Host per connection. */
   maxUploadBytes?: number
   /** Called when an online Host updates its accepted `AttentionDigest`. */
@@ -53,9 +55,65 @@ type ConnectionState = 'awaiting_hello' | 'authenticated' | 'closing' | 'closed'
 
 type Peer = { ws: WebSocket; id: string; role: 'host' | 'client'; capabilities: string[]; version: string; modern: boolean; lastPong: number; pendingNonces: string[]; evictedTombstoneUntil?: number }
 type RelayRate = { windowStart: number; frames: number; bytes: number }
-type Link = { fastLan: boolean; id: string; host: string; client: string; hostPeer: Peer; clientPeer: Peer; stage: 'pending' | 'accepted' | 'handshake' | 'ready'; created: number; counters: Map<string, number>; relayRates: Map<string, RelayRate>; preferredTransports: TransportName[]; iceCandidates: number }
+type Link = { fastLan: boolean; id: string; host: string; client: string; hostPeer: Peer; clientPeer: Peer; stage: 'pending' | 'accepted' | 'handshake' | 'ready'; selectedTransport?: TransportName; created: number; counters: Map<string, number>; relayRates: Map<string, RelayRate>; preferredTransports: TransportName[]; iceCandidates: number }
 type DroppedLink = { host: string; client: string; expiresAt: number; droppedFrames: number }
 type HostAttentionState = { digest?: AttentionDigest; lastRevision: number; tokens: number; lastRefillAt: number }
+
+export interface GatewayRelayRateSnapshot {
+  windowStart: number
+  frames: number
+  bytes: number
+}
+
+export interface GatewayPeerSnapshot {
+  id: string
+  role: 'host' | 'client'
+  version: string
+  modern: boolean
+  active: boolean
+  capabilities: string[]
+  lastPong: number
+  lastPongAgeMs: number
+  pendingHeartbeats: number
+  bufferedAmount: number
+  socketState: 'connecting' | 'open' | 'closing' | 'closed' | 'unknown'
+}
+
+export interface GatewayLinkSnapshot {
+  id: string
+  host: string
+  client: string
+  stage: Link['stage']
+  selectedTransport?: TransportName
+  preferredTransports: TransportName[]
+  created: number
+  ageMs: number
+  fastLan: boolean
+  iceCandidates: number
+  hostRelayCounter: number | null
+  clientRelayCounter: number | null
+  hostRelayRate: GatewayRelayRateSnapshot | null
+  clientRelayRate: GatewayRelayRateSnapshot | null
+  hostCapabilities: string[]
+  clientCapabilities: string[]
+}
+
+export interface GatewaySnapshot {
+  generatedAt: number
+  peers: GatewayPeerSnapshot[]
+  links: GatewayLinkSnapshot[]
+  droppedLinks: number
+  config: {
+    webrtcEnabled: boolean
+    turnEnabled: boolean
+    helloTimeoutMs: number
+    heartbeatIntervalMs: number
+    heartbeatDisconnectMs: number
+    forceTerminateGraceMs: number
+    maxFramesPerSec: number
+    maxUploadBytes: number | null
+  }
+}
 
 /** Bounded concurrency limits for parallel Client Control WebSockets. */
 const MAX_CLIENT_SOCKETS_PER_DEVICE = 16
@@ -93,7 +151,7 @@ const WEBRTC_FALLBACK_TIMEOUT_MS = 12_000
 const DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS = 3_000
 const SUPPORTED_TRANSPORTS = ['transport.lan', 'transport.p2p', 'transport.turn', 'transport.relay'] as const
 const TRANSPORT_NAMES = ['lan', 'p2p', 'turn', 'relay'] as const
-type TransportName = (typeof TRANSPORT_NAMES)[number]
+export type TransportName = (typeof TRANSPORT_NAMES)[number]
 
 const MODERN_HOST_CAPABILITIES = new Set([
   'transport.relay.attach',
@@ -177,6 +235,7 @@ export class Gateway {
   private readonly onAttentionClear?: (hostId: string) => void
   readonly turnEnabled: boolean
   readonly webrtcEnabled: boolean
+  readonly serverVersion: string
   private readonly webrtcFallbackTimeoutMs?: number
   private readonly maxUploadBytes?: number
   readonly helloTimeoutMs: number
@@ -199,6 +258,7 @@ export class Gateway {
     this.logger = options.logger ?? new Logger('gateway', options.logLevel ?? 'info')
     this.turnEnabled = options.turnEnabled === true
     this.webrtcEnabled = options.webrtcEnabled !== false
+    this.serverVersion = options.serverVersion ?? 'self-hosted/0.1.0'
     this.webrtcFallbackTimeoutMs = parseWebrtcFallbackTimeoutMs(options.webrtcFallbackTimeoutMs)
     this.maxUploadBytes = parseMaxUploadBytes(options.maxUploadBytes)
     this.onAttentionSignal = options.onAttentionSignal
@@ -499,6 +559,62 @@ export class Gateway {
     const digest = this.attentionStates.get(deviceId)?.digest
     return digest ? { ...digest } : undefined
   }
+  snapshot(now = Date.now()): GatewaySnapshot {
+    const socketStates: Record<number, GatewayPeerSnapshot['socketState']> = {
+      0: 'connecting', 1: 'open', 2: 'closing', 3: 'closed',
+    }
+    return {
+      generatedAt: now,
+      peers: this.allPeers().filter(peer => this.isPeerActive(peer)).map(peer => ({
+        id: peer.id,
+        role: peer.role,
+        version: peer.version,
+        modern: peer.modern,
+        active: true,
+        capabilities: [...peer.capabilities],
+        lastPong: peer.lastPong,
+        lastPongAgeMs: Math.max(0, now - peer.lastPong),
+        pendingHeartbeats: peer.pendingNonces.length,
+        bufferedAmount: peer.ws.bufferedAmount,
+        socketState: socketStates[peer.ws.readyState] ?? 'unknown',
+      })),
+      links: [...this.links.values()]
+        .filter(link => this.isPeerActive(link.hostPeer) && this.isPeerActive(link.clientPeer))
+        .map(link => {
+          const hostRate = link.relayRates.get(link.host)
+          const clientRate = link.relayRates.get(link.client)
+          return {
+            id: link.id,
+            host: link.host,
+            client: link.client,
+            stage: link.stage,
+            ...(link.selectedTransport === undefined ? {} : { selectedTransport: link.selectedTransport }),
+            preferredTransports: [...link.preferredTransports],
+            created: link.created,
+            ageMs: Math.max(0, now - link.created),
+            fastLan: link.fastLan,
+            iceCandidates: link.iceCandidates,
+            hostRelayCounter: link.counters.get(link.host) ?? null,
+            clientRelayCounter: link.counters.get(link.client) ?? null,
+            hostRelayRate: hostRate ? { ...hostRate } : null,
+            clientRelayRate: clientRate ? { ...clientRate } : null,
+            hostCapabilities: [...link.hostPeer.capabilities],
+            clientCapabilities: [...link.clientPeer.capabilities],
+          }
+        }),
+      droppedLinks: this.droppedLinks.size,
+      config: {
+        webrtcEnabled: this.webrtcEnabled,
+        turnEnabled: this.turnEnabled,
+        helloTimeoutMs: this.helloTimeoutMs,
+        heartbeatIntervalMs: this.heartbeatIntervalMs,
+        heartbeatDisconnectMs: this.heartbeatDisconnectMs,
+        forceTerminateGraceMs: this.forceTerminateGraceMs,
+        maxFramesPerSec: this.maxFramesPerSec,
+        maxUploadBytes: this.maxUploadBytes ?? null,
+      },
+    }
+  }
   private supportedCapabilities(): string[] {
     return [
       ...(this.webrtcEnabled
@@ -687,7 +803,7 @@ export class Gateway {
             ?? (webrtcEnabled && !this.turnEnabled ? DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS : WEBRTC_FALLBACK_TIMEOUT_MS)
           this.send(peer, createControlFrame('hello.ack', {
             protocol: 1,
-            serverVersion: 'self-hosted/0.1.0',
+            serverVersion: this.serverVersion,
             connectionSessionId: randomUUID(),
             heartbeatIntervalMs: this.heartbeatIntervalMs,
             maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
@@ -1111,6 +1227,7 @@ export class Gateway {
       ? 'p2p'
       : transport
     if (!link.preferredTransports.includes(selected)) throw new ApiError('CAPABILITY_NOT_SUPPORTED')
+    link.selectedTransport = selected
     if (selected === 'relay' && !other.modern) return
     this.send(other, selected === transport
       ? createControlFrame('transport.selected', { ...payload })

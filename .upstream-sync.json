@@ -1,0 +1,9 @@
+{
+  "upstreamRef": "upstream/main",
+  "lastSyncedCommit": "be59f5b14e2536adde76b1912fd55dd242475b15",
+  "lastSyncedAt": "2027-01-01T18:54:25+08:00",
+  "scope": [
+    "apps/server/src",
+    "packages/protocol/src"
+  ]
+}
