@@ -22,6 +22,12 @@
 - 补充 `connect.request`、Host 接受/拒绝、pending 超时和配额拒绝的结构化日志，便于定位移动数据下连接建立的阻塞点。
 - 未引入独立 Relay 节点，Relay 仍通过 Control WebSocket 转发 Noise 密文。
 
+### 3. 同步的上游 Server 更新
+
+- 支持可选的滑动 refresh 期限：默认保持首次授权后的 30 天固定期限；设置 `DSH_SERVER_REFRESH_SLIDING_ENABLED=1` 后，每次成功轮换 refresh token 从当时起续期 30 天，可用 `DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS` 设置总期限上限。
+- 后继 refresh 凭据过期后停止恢复并统一返回 401，不再错误地按 503 内部错误处理。
+- `packages/protocol/src` 对齐上游当前版本；上游的移动端、插件和桌面端改动不纳入这个 Server-only fork。
+
 ## Docker 部署
 
 `git clone` 后不能零配置直接执行 `docker compose up`，因为 Server 强制要求 `DSH_SERVER_ACCOUNT` 和至少 12 位的 `DSH_SERVER_PASSWORD`。clone 后创建并编辑 `.env`，然后就可以直接用 Compose 本地构建和启动：
